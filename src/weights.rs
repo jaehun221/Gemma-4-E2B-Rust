@@ -5,10 +5,10 @@ use ndarray::{Array1, Array2, Array3, ArrayView2, s};
 use safetensors::SafeTensors;
 use tokenizers::Tokenizer;
 
-use crate::config::{Config, TextConfig};
+use crate::config::{Config, ProcessorConfig, TextConfig};
 use crate::loader::{get_tensor, to_f32};
 use crate::operation::{argmax, decoder_block, rms_norm, rope_tables};
-use crate::vision::VisionWeights;
+use crate::vision::{VisionWeights, };
 
 // 현재 f32로 처리하고 있으나, MultiModal 구현 후 양자화 적용을 고려
 pub struct Weights {
@@ -89,6 +89,20 @@ impl Weights {
         tokenizer.decode(&tokens[1..], false).unwrap()
     }
 
+    pub fn generate_with_image(
+        &self,
+        path: &str,
+        text: &str,
+        tokenizer: &Tokenizer,
+        cfg: &Config,
+        prc_cfg: &ProcessorConfig,
+        max: usize,
+    ) -> String {
+        let feat = self.vision.encode_image(path, prc_cfg, &cfg.vision_config);
+        let ids = Self::build_image_prompt(feat.nrows(), text, tokenizer, cfg);
+        self.generate_input_token_id(&ids, Some(feat.view()), tokenizer, cfg, max)
+    }
+
     // .npy로 미리 생성해둔 token_id로 테스트 하기 위해 생성
     pub fn generate_input_token_id(
         &self,
@@ -114,6 +128,19 @@ impl Weights {
         }
 
         tokenizer.decode(&token[token_ids.len()..], false).unwrap()
+    }
+
+    pub fn build_image_prompt(n_image: usize, text: &str, tokenizer: &Tokenizer, cfg: &Config) -> Vec<u32> {
+        let tok = |s: &str| tokenizer.token_to_id(s).unwrap_or_else(|| panic!("token not found: {s}"));
+        let boi = tok("<|image>");
+        let eoi = tok("<image|>");
+        assert_eq!(tok("<|image|>"), cfg.image_token_id, "image token id mismatch");
+
+        let mut ids = vec![cfg.text_config.bos_token_id, boi];
+        ids.extend(std::iter::repeat(cfg.image_token_id).take(n_image));
+        ids.push(eoi);
+        ids.extend(tokenizer.encode(text, false).unwrap().get_ids());
+        ids
     }
 
     pub fn forward(

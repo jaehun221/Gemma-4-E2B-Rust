@@ -15,17 +15,24 @@ use weights::Weights;
 use operation::{vision_block, rope_tables_2d};
 
 fn main() {
-    // TODO image 전처리 및 VIT
-
-    // image 처리를 아직 구현하지 않았으므로 python으로 구해둔 .npy값을 임시로 사용
     let cfg = Config::load_config("gemma-4-e2b/config.json");
-    let w = Weights::weights_load("gemma-4-e2b/model.safetensors", &cfg);
 
-    let tokenizer = Tokenizer::from_file("gemma-4-e2b/tokenizer.json").unwrap();
     let mut prc_cfg = ProcessorConfig::load_processor_config("gemma-4-e2b/processor_config.json");
     prc_cfg.image_processor.max_soft_tokens = 70;
 
-    verify_encoder(&w, &cfg, &prc_cfg);
+    let w = Weights::weights_load("gemma-4-e2b/model.safetensors", &cfg);
+    let tokenizer = Tokenizer::from_file("gemma-4-e2b/tokenizer.json").unwrap();
+
+    println!("{}", w.generate_with_image("test_480x288.png", "This image shows", &tokenizer, &cfg, &prc_cfg, 30));
+    // let out = w.generate_with_image(
+    //     "test_480x288.png",
+    //     "Describe this image.",
+    //     &tokenizer,
+    //     &cfg,
+    //     &prc_cfg,
+    //     30,
+    // );
+    // println!("{out}");
 
     // let i_npy: Array2<i64> = read_npy("ref/input_ids.npy").expect("read failed");
     // let i_npy_u32: Vec<u32> = i_npy.iter().map(|&x| x as u32).collect();

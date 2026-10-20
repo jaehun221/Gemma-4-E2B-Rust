@@ -5,7 +5,7 @@ use safetensors::SafeTensors;
 use crate::config::{ProcessorConfig, VisionConfig};
 use crate::loader::get_tensor;
 use crate::weights::Norms;
-use crate::operation::{rope_tables_2d, vision_block};
+use crate::operation::{rope_tables_2d, vision_block, rms_norm_v};
 
 pub struct PatchInput {
     pub pixels: Array2<f32>,
@@ -43,6 +43,30 @@ pub struct VisionWeights {
     pub pos_table_y: Array2<f32>,
     pub layers: Vec<VisionLayer>,
     pub embed_proj: Array2<f32>,
+}
+
+pub fn pool(
+    h: ArrayView2<f32>,
+    positions: &[(usize, usize)],
+    grid: (usize, usize),
+    k: usize,
+) -> Array2<f32> {
+    let (pw, ph) = grid;
+    let cw = pw / k;
+    let ch = ph / k;
+    let hidden = h.ncols();
+
+    let mut out = Array2::<f32>::zeros((cw * ch, hidden));
+
+    for (n, &(x, y)) in positions.iter().enumerate() {
+        let cell = x / k + cw * (y / k);
+        let mut row = out.row_mut(cell);
+        row += &h.row(n);
+    }
+
+    let scale = (hidden as f32).sqrt() / (k * k) as f32;
+    out.mapv_inplace(|v| v * scale);
+    out
 }
 
 // image 연산을 위한 전처리
@@ -115,6 +139,19 @@ impl VisionWeights {
             h = vision_block(h.view(), l, &cos, &sin, cfg);
         }
         h
+    }
+
+    pub fn embed(&self, x: ArrayView2<f32>, eps: f32) -> Array2<f32> {
+        let x = rms_norm_v(x, eps);
+        x.dot(&self.embed_proj.t())
+    }
+
+    pub fn encode_image(&self, path: &str, prc_cfg: &ProcessorConfig, cfg: &VisionConfig) -> Array2<f32> {
+        let input = preprocess(path, prc_cfg);
+        let h = self.patch_embed(&input);
+        let h = self.encode(h, &input.positions, cfg);
+        let h = pool(h.view(), &input.positions, input.grid, cfg.pooling_kernel_size);
+        self.embed(h.view(), cfg.rms_norm_eps)
     }
 
     pub fn load(tensors: &SafeTensors, cfg: &VisionConfig) -> Self {
