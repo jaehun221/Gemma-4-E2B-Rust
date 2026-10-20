@@ -1,6 +1,7 @@
 use ndarray::{Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
 
-use crate::config::TextConfig;
+use crate::config::{TextConfig, VisionConfig};
+use crate::vision::VisionLayer;
 use crate::weights::{Attn, Block};
 
 pub fn rms_norm(x: ArrayView2<f32>, w: ArrayView1<f32>, eps: f32) -> Array2<f32> {
@@ -68,11 +69,17 @@ pub fn apply_rope(q: &mut Array2<f32>, cos_table: &Array2<f32>, sin_table: &Arra
     }
 }
 
-pub fn rope_tables_2d(positions: &[(usize, usize)], head_dim: usize, base: f32) -> (Array2<f32>, Array2<f32>) {
+pub fn rope_tables_2d(
+    positions: &[(usize, usize)],
+    head_dim: usize,
+    base: f32,
+) -> (Array2<f32>, Array2<f32>) {
     let half = head_dim / 2;
     let n_freq = half / 2;
 
-    let inv_freq: Vec<f32> = (0..n_freq).map(|i| 1.0 / base.powf((2 * i) as f32 / half as f32)).collect();
+    let inv_freq: Vec<f32> = (0..n_freq)
+        .map(|i| 1.0 / base.powf((2 * i) as f32 / half as f32))
+        .collect();
 
     let n = positions.len();
     let mut cos = Array2::<f32>::zeros((n, head_dim));
@@ -96,7 +103,13 @@ pub fn rope_tables_2d(positions: &[(usize, usize)], head_dim: usize, base: f32) 
     (cos, sin)
 }
 
-pub fn apply_rope_2d(x: &mut Array2<f32>, cos: &Array2<f32>, sin: &Array2<f32>, num_heads: usize, head_dim: usize) {
+pub fn apply_rope_2d(
+    x: &mut Array2<f32>,
+    cos: &Array2<f32>,
+    sin: &Array2<f32>,
+    num_heads: usize,
+    head_dim: usize,
+) {
     let half = head_dim / 2;
     let quarter = half / 2;
 
@@ -106,12 +119,12 @@ pub fn apply_rope_2d(x: &mut Array2<f32>, cos: &Array2<f32>, sin: &Array2<f32>, 
                 let xb = h * head_dim + axis * half;
                 let tb = axis * half;
                 for j in 0..quarter {
-                    let a = x[[p, xb +j]];
+                    let a = x[[p, xb + j]];
                     let b = x[[p, xb + j + quarter]];
                     let c = cos[[p, tb + j]];
                     let s = sin[[p, tb + j]];
-                    x[[p, xb +j]] = a * c - b *s;
-                    x[[p, xb + j + quarter]] = b* c + a * s;
+                    x[[p, xb + j]] = a * c - b * s;
+                    x[[p, xb + j + quarter]] = b * c + a * s;
                 }
             }
         }
@@ -131,6 +144,14 @@ pub fn mlp(
     hidden = hidden * up;
 
     hidden.dot(&down_proj.t())
+}
+
+pub fn vision_mlp(x: ArrayView2<f32>, l: &VisionLayer) -> Array2<f32> {
+    let gate = l.gate.forward(x);
+    let gate = gate.mapv(gelu);
+    let up = l.up.forward(x);
+    let mid = &gate * &up;
+    l.down.forward(mid.view())
 }
 
 fn gelu(x: f32) -> f32 {
@@ -198,6 +219,53 @@ fn attention(
     (out, k, v)
 }
 
+fn vision_attention(
+    x: ArrayView2<f32>,
+    l: &VisionLayer,
+    cos: &Array2<f32>,
+    sin: &Array2<f32>,
+    cfg: &VisionConfig,
+) -> Array2<f32> {
+    let n = x.nrows();
+    let heads = cfg.num_attention_heads;
+    let hd = cfg.head_dim;
+    let eps = cfg.rms_norm_eps;
+
+    let q = l.q.forward(x);
+    let k = l.k.forward(x);
+    let v = l.v.forward(x);
+
+    let q = q.into_shape_with_order((n * heads, hd)).unwrap();
+    let q = rms_norm(q.view(), l.q_norm.view(), eps);
+    let mut q = q.into_shape_with_order((n, heads * hd)).unwrap();
+
+    let k = k.into_shape_with_order((n * heads, hd)).unwrap();
+    let k = rms_norm(k.view(), l.k_norm.view(), eps);
+    let mut k = k.into_shape_with_order((n, heads * hd)).unwrap();
+
+    let v = v.into_shape_with_order((n * heads, hd)).unwrap();
+    let v = rms_norm_v(v.view(), eps);
+    let v = v.into_shape_with_order((n, heads * hd)).unwrap();
+
+    apply_rope_2d(&mut q, cos, sin, heads, hd);
+    apply_rope_2d(&mut k, cos, sin, heads, hd);
+
+    let mut out = Array2::<f32>::zeros((n, heads * hd));
+
+    for h in 0..heads {
+        let cols = s![.., h * hd..(h + 1) * hd];
+        let qh = q.slice(cols);
+        let kh = k.slice(cols);
+        let vh = v.slice(cols);
+
+        let mut scores = qh.dot(&kh.t());
+        softmax(&mut scores);
+        out.slice_mut(cols).assign(&scores.dot(&vh));
+    }
+
+    l.o.forward(out.view())
+}
+
 fn masking(score: &mut Array2<f32>, is_sliding: bool, sliding_window: usize) {
     let n = score.dim().0;
 
@@ -214,12 +282,12 @@ fn masking(score: &mut Array2<f32>, is_sliding: bool, sliding_window: usize) {
 
 fn softmax(x: &mut Array2<f32>) {
     for mut row in x.axis_iter_mut(Axis(0)) {
-        let max_vlaue = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+        let max_value = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
 
         let mut sum = 0.0;
 
         for i in row.iter_mut() {
-            *i = (*i - max_vlaue).exp();
+            *i = (*i - max_value).exp();
             sum += *i;
         }
 
@@ -279,6 +347,28 @@ pub fn decoder_block(
     h = residual + h;
 
     (h * block.ple.scalar, k, v)
+}
+
+pub fn vision_block(
+    x: ArrayView2<f32>,
+    l: &VisionLayer,
+    cos: &Array2<f32>,
+    sin: &Array2<f32>,
+    cfg: &VisionConfig,
+) -> Array2<f32> {
+    let eps = cfg.rms_norm_eps;
+
+    let residual = x.to_owned();
+    let mut h = rms_norm(x, l.norm.input_norm.view(), eps);
+    h = vision_attention(h.view(), l, cos, sin, cfg);
+    h = rms_norm(h.view(), l.norm.post_attn_norm.view(), eps);
+    h = residual + h;
+
+    let residual = h.clone();
+    h = rms_norm(h.view(), l.norm.pre_ffn_norm.view(), eps);
+    h = vision_mlp(h.view(), l);
+    h = rms_norm(h.view(), l.norm.post_ffn_norm.view(), eps);
+    residual + h
 }
 
 pub fn argmax(x: ArrayView1<f32>) -> usize {

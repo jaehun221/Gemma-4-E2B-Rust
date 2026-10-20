@@ -5,6 +5,7 @@ use safetensors::SafeTensors;
 use crate::config::{ProcessorConfig, VisionConfig};
 use crate::loader::get_tensor;
 use crate::weights::Norms;
+use crate::operation::{rope_tables_2d, vision_block};
 
 pub struct PatchInput {
     pub pixels: Array2<f32>,
@@ -105,6 +106,17 @@ pub fn preprocess(path: &str, prc_cfg: &ProcessorConfig) -> PatchInput {
 }
 
 impl VisionWeights {
+    pub fn encode(&self, h: Array2<f32>, positions: &[(usize, usize)], cfg: &VisionConfig) -> Array2<f32> {
+        
+        let (cos, sin) = rope_tables_2d(positions, cfg.head_dim, cfg.rope_parameters.rope_theta);
+
+        let mut h = h;
+        for l in &self.layers {
+            h = vision_block(h.view(), l, &cos, &sin, cfg);
+        }
+        h
+    }
+
     pub fn load(tensors: &SafeTensors, cfg: &VisionConfig) -> Self {
         let clipped = |p: &str| ClippedLinear {
             weight: get_tensor::<Ix2>(tensors, &format!("{p}.linear.weight")),
@@ -179,16 +191,12 @@ impl VisionWeights {
 
         h
     }
-
-    
 }
 
 impl ClippedLinear {
-
     pub fn forward(&self, x: ArrayView2<f32>) -> Array2<f32> {
         let x = x.mapv(|v| v.clamp(self.in_min, self.in_max));
         let y = x.dot(&self.weight.t());
         y.mapv(|v| v.clamp(self.out_min, self.out_max))
     }
 }
-
