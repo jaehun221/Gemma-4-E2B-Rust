@@ -4,8 +4,8 @@ use safetensors::SafeTensors;
 
 use crate::config::{ProcessorConfig, VisionConfig};
 use crate::loader::get_tensor;
+use crate::operation::{rms_norm_v, rope_tables_2d, vision_block};
 use crate::weights::Norms;
-use crate::operation::{rope_tables_2d, vision_block, rms_norm_v};
 
 pub struct PatchInput {
     pub pixels: Array2<f32>,
@@ -82,11 +82,11 @@ pub fn preprocess(path: &str, prc_cfg: &ProcessorConfig) -> PatchInput {
     let (w, h) = img.dimensions();
 
     let cell_size = img_cfg.patch_size * img_cfg.pooling_kernel_size;
-    let target_area = img_cfg.max_soft_tokens as f64 * (cell_size * cell_size) as f64;
+    let target_area = img_cfg.max_soft_tokens as f32 * (cell_size * cell_size) as f32;
 
-    let scale = (target_area / (h * w) as f64).sqrt(); // iamge size가 클 경우 f32범위를 벗어날 수 있어 f64 사용
-    let h_target = (h as f64 * scale / cell_size as f64).floor() as usize * cell_size;
-    let w_target = (w as f64 * scale / cell_size as f64).floor() as usize * cell_size;
+    let scale = (target_area / (h * w) as f32).sqrt();
+    let h_target = (h as f32 * scale / cell_size as f32).floor() as usize * cell_size;
+    let w_target = (w as f32 * scale / cell_size as f32).floor() as usize * cell_size;
 
     if h_target != h as usize && w_target != w as usize {
         // TODO: resize는 정해둔 이미지 사이즈로 테스트 후 정상 작동하면 이후에 추가
@@ -113,12 +113,13 @@ pub fn preprocess(path: &str, prc_cfg: &ProcessorConfig) -> PatchInput {
 
     for r in 0..ph {
         for c in 0..pw {
-            let patch = img_arr.slice(s![r * p..r * p + p, c * p..c * p + p, ..]);
+            let patch = img_arr.slice(s![r * p..r * p + p, c * p..c * p + p, ..]); // [16, 16, 3]
             pixel_buf.extend(patch.iter());
             positions.push((c, r));
         }
     }
 
+    // [540, 768]
     let pixels = Array2::from_shape_vec((ph * pw, patch_len), pixel_buf)
         .expect("patch buffer size mismatch");
 
@@ -130,8 +131,12 @@ pub fn preprocess(path: &str, prc_cfg: &ProcessorConfig) -> PatchInput {
 }
 
 impl VisionWeights {
-    pub fn encode(&self, h: Array2<f32>, positions: &[(usize, usize)], cfg: &VisionConfig) -> Array2<f32> {
-        
+    pub fn encode(
+        &self,
+        h: Array2<f32>,
+        positions: &[(usize, usize)],
+        cfg: &VisionConfig,
+    ) -> Array2<f32> {
         let (cos, sin) = rope_tables_2d(positions, cfg.head_dim, cfg.rope_parameters.rope_theta);
 
         let mut h = h;
@@ -146,11 +151,21 @@ impl VisionWeights {
         x.dot(&self.embed_proj.t())
     }
 
-    pub fn encode_image(&self, path: &str, prc_cfg: &ProcessorConfig, cfg: &VisionConfig) -> Array2<f32> {
+    pub fn encode_image(
+        &self,
+        path: &str,
+        prc_cfg: &ProcessorConfig,
+        cfg: &VisionConfig,
+    ) -> Array2<f32> {
         let input = preprocess(path, prc_cfg);
         let h = self.patch_embed(&input);
         let h = self.encode(h, &input.positions, cfg);
-        let h = pool(h.view(), &input.positions, input.grid, cfg.pooling_kernel_size);
+        let h = pool(
+            h.view(),
+            &input.positions,
+            input.grid,
+            cfg.pooling_kernel_size,
+        );
         self.embed(h.view(), cfg.rms_norm_eps)
     }
 

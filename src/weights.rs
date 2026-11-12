@@ -8,7 +8,7 @@ use tokenizers::Tokenizer;
 use crate::config::{Config, ProcessorConfig, TextConfig};
 use crate::loader::{get_tensor, to_f32};
 use crate::operation::{argmax, decoder_block, rms_norm, rope_tables};
-use crate::vision::{VisionWeights, };
+use crate::vision::VisionWeights;
 
 // 현재 f32로 처리하고 있으나, MultiModal 구현 후 양자화 적용을 고려
 pub struct Weights {
@@ -61,6 +61,7 @@ pub struct Mlp {
 }
 
 impl Weights {
+    // 이후 generate_with_image와 통합
     pub fn generate(
         &self,
         prompt: &str,
@@ -75,7 +76,7 @@ impl Weights {
         tokens.extend(tokenizer.encode(prompt, false).unwrap().get_ids());
 
         for _ in 0..max {
-            let logits = self.forward(&tokens, image_features, &cfg);
+            let (logits, _) = self.forward(&tokens, image_features, &cfg);
             let last = logits.row(logits.dim().0 - 1);
 
             let next = argmax(last) as u32;
@@ -99,6 +100,7 @@ impl Weights {
         max: usize,
     ) -> String {
         let feat = self.vision.encode_image(path, prc_cfg, &cfg.vision_config);
+
         let ids = Self::build_image_prompt(feat.nrows(), text, tokenizer, cfg);
         self.generate_input_token_id(&ids, Some(feat.view()), tokenizer, cfg, max)
     }
@@ -116,7 +118,7 @@ impl Weights {
 
         let mut token: Vec<u32> = token_ids.to_vec();
         for _ in 0..max {
-            let logits = self.forward(&token, image_features, &cfg);
+            let (logits, _) = self.forward(&token, image_features, &cfg);
             let last = logits.row(logits.dim().0 - 1);
 
             let next = argmax(last) as u32;
@@ -130,11 +132,24 @@ impl Weights {
         tokenizer.decode(&token[token_ids.len()..], false).unwrap()
     }
 
-    pub fn build_image_prompt(n_image: usize, text: &str, tokenizer: &Tokenizer, cfg: &Config) -> Vec<u32> {
-        let tok = |s: &str| tokenizer.token_to_id(s).unwrap_or_else(|| panic!("token not found: {s}"));
+    pub fn build_image_prompt(
+        n_image: usize,
+        text: &str,
+        tokenizer: &Tokenizer,
+        cfg: &Config,
+    ) -> Vec<u32> {
+        let tok = |s: &str| {
+            tokenizer
+                .token_to_id(s)
+                .unwrap_or_else(|| panic!("token not found: {s}"))
+        };
         let boi = tok("<|image>");
         let eoi = tok("<image|>");
-        assert_eq!(tok("<|image|>"), cfg.image_token_id, "image token id mismatch");
+        assert_eq!(
+            tok("<|image|>"),
+            cfg.image_token_id,
+            "image token id mismatch"
+        );
 
         let mut ids = vec![cfg.text_config.bos_token_id, boi];
         ids.extend(std::iter::repeat(cfg.image_token_id).take(n_image));
@@ -148,7 +163,7 @@ impl Weights {
         token_ids: &[u32],
         image_features: Option<ArrayView2<f32>>,
         cfg: &Config,
-    ) -> Array2<f32> {
+    ) -> (Array2<f32>, KVCache) {
         let tc = &cfg.text_config;
 
         let (mut hidden, ple) = self.prepare_inputs(token_ids, image_features, cfg);
@@ -169,21 +184,15 @@ impl Weights {
             0.25,
         );
 
-        let mut kv_sliding: Option<(Array2<f32>, Array2<f32>)> = None;
-        let mut kv_full: Option<(Array2<f32>, Array2<f32>)> = None;
+        let mut cache = KVCache::new(cfg);
 
         for (i, block) in self.layer.iter().enumerate() {
             let is_sliding = tc.layer_types[i] == "sliding_attention";
-            let is_shared = i > 14;
 
-            let kv_share = if is_shared {
-                if is_sliding {
-                    kv_sliding.as_ref().map(|(k, v)| (k, v))
-                } else {
-                    kv_full.as_ref().map(|(k, v)| (k, v))
-                }
+            let (src, shared) = if i < 15 {
+                (i, false)
             } else {
-                None
+                (if is_sliding { 13 } else { 14 }, true)
             };
 
             let per_layer_input = ple.slice(s![.., i, ..]);
@@ -195,7 +204,8 @@ impl Weights {
 
             let (out, k, v) = decoder_block(
                 hidden.view(),
-                kv_share,
+                (&cache.k[src], &cache.v[src]),
+                shared,
                 block,
                 per_layer_input,
                 cos,
@@ -204,11 +214,10 @@ impl Weights {
                 is_sliding,
             );
 
-            // KV Share를 사용하지 않는 레이어중 마지막 레이어를 타입별로 저장하여 공유한다.
-            if i == 13 {
-                kv_sliding = Some((k, v))
-            } else if i == 14 {
-                kv_full = Some((k, v))
+            // KV Cache 저장
+            if !shared {
+                cache.k[i] = k;
+                cache.v[i] = v;
             }
 
             hidden = out;
@@ -219,7 +228,44 @@ impl Weights {
         let cap = tc.final_logit_softcapping;
         let logits = logits.mapv(|x| cap * (x / cap).tanh());
 
-        logits
+        (logits, cache)
+    }
+
+    // KV Cache 구현 중
+    pub fn decode_step(&self, token: u32, cache: &mut KVCache, cfg: &Config) {
+        let tc = &cfg.text_config;
+        let pos = cache.k[0].nrows();
+
+        let (mut hidden, ple) = self.prepare_inputs(&[token], None, cfg);
+
+        let (cos_s, sin_s) = rope_tables(
+            pos + 1,
+            tc.head_dim,
+            tc.rope_parameters.sliding_attention.rope_theta,
+            1.0,
+        );
+        let (cos_g, sin_g) = rope_tables(
+            pos + 1,
+            tc.global_head_dim,
+            tc.rope_parameters.full_attention.rope_theta,
+            0.25,
+        );
+
+        let cos_s = cos_s.slice(s![-1.., ..]).to_owned();
+        let sin_s = sin_s.slice(s![-1.., ..]).to_owned();
+        let cos_g = cos_g.slice(s![-1.., ..]).to_owned();
+        let sin_g = sin_g.slice(s![-1.., ..]).to_owned();
+
+        for (i, block) in self.layer.iter().enumerate() {
+            let is_sliding = tc.layer_types[i] == "sliding_attention";
+            let (src,shared) = if is_sliding {
+                (i, false)
+            } else {
+                (if is_sliding { 13 } else { 14 }, true)
+            };
+
+            let per_layer_input = ple.slice(s![.., i, ..]);
+        }
     }
 
     pub fn prepare_inputs(
@@ -445,5 +491,30 @@ impl Weights {
         }
 
         out
+    }
+}
+
+pub struct KVCache {
+    pub k: Vec<Array2<f32>>,
+    pub v: Vec<Array2<f32>>,
+}
+
+impl KVCache {
+    pub fn new(cfg: &Config) -> Self {
+        let tc = &cfg.text_config;
+        let mut k: Vec<Array2<f32>> = Vec::with_capacity(15);
+        let mut v: Vec<Array2<f32>> = Vec::with_capacity(15);
+
+        for i in 0..15 {
+            let dim = if tc.layer_types[i] == "sliding_attention" {
+                tc.head_dim
+            } else {
+                tc.global_head_dim
+            };
+            k.push(Array2::zeros((0, dim)));
+            v.push(Array2::zeros((0, dim)));
+        }
+
+        Self { k, v }
     }
 }

@@ -2,7 +2,7 @@ use ndarray::{Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
 
 use crate::config::{TextConfig, VisionConfig};
 use crate::vision::VisionLayer;
-use crate::weights::{Attn, Block};
+use crate::weights::{Attn, Block, KVCache};
 
 pub fn rms_norm(x: ArrayView2<f32>, w: ArrayView1<f32>, eps: f32) -> Array2<f32> {
     let mut out = Array2::zeros(x.dim()); // x.dim(): [token수, 가중치 수]
@@ -161,7 +161,8 @@ fn gelu(x: f32) -> f32 {
 
 fn attention(
     x: ArrayView2<f32>,
-    kv: Option<(&Array2<f32>, &Array2<f32>)>,
+    kv: (&Array2<f32>, &Array2<f32>),
+    shared: bool,
     attn: &Attn,
     cos_table: &Array2<f32>,
     sin_table: &Array2<f32>,
@@ -175,20 +176,23 @@ fn attention(
     };
 
     // KV Share 이전 Layer에서 전달받은 kv가 있다면 복사하여 사용, 없다면 새로 생성한다.
-    let (k, v) = match kv {
-        Some((k, v)) => (k.clone(), v.clone()),
-        None => {
-            let mut k = x.dot(&attn.attn_k.t());
-            let v = x.dot(&attn.attn_v.t());
-            k = rms_norm(k.view(), attn.k_norm.view(), cfg.rms_norm_eps);
-            apply_rope(&mut k, cos_table, sin_table);
+    let (k, v) = if shared {
+        (kv.0.clone(), kv.1.clone())
+    } else {
+        let mut k = x.dot(&attn.attn_k.t());
+        k = rms_norm(k.view(), attn.k_norm.view(), cfg.rms_norm_eps);
+        apply_rope(&mut k, cos_table, sin_table);
+        let v = x.dot(&attn.attn_v.t());
 
-            // gemma4에서는 v를 정규화 할 때 별도의 가중치가 없는것을 확인함
-            let v = rms_norm_v(v.view(), cfg.rms_norm_eps);
+        // gemma4에서는 v를 정규화 할 때 별도의 가중치가 없는것을 확인함
+        let v = rms_norm_v(v.view(), cfg.rms_norm_eps);
 
-            (k, v)
-        }
+        (
+            concatenate(Axis(0), &[kv.0.view(), k.view()]).unwrap(),
+            concatenate(Axis(0), &[kv.1.view(), v.view()]).unwrap(),
+        )
     };
+    let offset = k.nrows() - x.nrows();
 
     let q = x.dot(&attn.attn_q.t());
 
@@ -204,7 +208,7 @@ fn attention(
         // score [T, T]
         let mut score = q_head_norm.dot(&k.t());
 
-        masking(&mut score, is_sliding, cfg.sliding_window);
+        masking(&mut score, is_sliding, cfg.sliding_window, offset);
         softmax(&mut score);
 
         let head_out_v = score.dot(&v);
@@ -266,12 +270,13 @@ fn vision_attention(
     l.o.forward(out.view())
 }
 
-fn masking(score: &mut Array2<f32>, is_sliding: bool, sliding_window: usize) {
-    let n = score.dim().0;
+fn masking(score: &mut Array2<f32>, is_sliding: bool, sliding_window: usize, offset: usize) {
+    let (nq, nk) = score.dim();
 
-    for i in 0..n {
-        for j in 0..n {
-            if j > i {
+    for i in 0..nq {
+        let qi = offset + i;
+        for j in 0..nk {
+            if j > qi {
                 score[[i, j]] = f32::NEG_INFINITY;
             } else if is_sliding && i - j > sliding_window {
                 score[[i, j]] = f32::NEG_INFINITY;
@@ -301,7 +306,8 @@ fn softmax(x: &mut Array2<f32>) {
 #[allow(dead_code)]
 pub fn decoder_block(
     x: ArrayView2<f32>,
-    kv: Option<(&Array2<f32>, &Array2<f32>)>,
+    kv: (&Array2<f32>, &Array2<f32>),
+    shared: bool,
     block: &Block,
     per_layer_input: ArrayView2<f32>,
     cos_table: &Array2<f32>,
@@ -315,6 +321,7 @@ pub fn decoder_block(
     let (h, k, v) = attention(
         h.view(),
         kv,
+        shared,
         &block.attn,
         cos_table,
         sin_table,
