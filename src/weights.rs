@@ -117,16 +117,18 @@ impl Weights {
         let tc = &cfg.text_config;
 
         let mut token: Vec<u32> = token_ids.to_vec();
+
+        let (logits, mut cache) = self.forward(&token, image_features, cfg);
+        let mut next = argmax(logits.row(logits.dim().0 - 1)) as u32;
+
         for _ in 0..max {
-            let (logits, _) = self.forward(&token, image_features, &cfg);
-            let last = logits.row(logits.dim().0 - 1);
-
-            let next = argmax(last) as u32;
-
             if next == tc.eos_token_id {
                 break;
             }
             token.push(next);
+
+            let logits = self.decode_step(next, &mut cache, cfg);
+            next = argmax(logits.view()) as u32;
         }
 
         tokenizer.decode(&token[token_ids.len()..], false).unwrap()
@@ -232,7 +234,7 @@ impl Weights {
     }
 
     // KV Cache 구현 중
-    pub fn decode_step(&self, token: u32, cache: &mut KVCache, cfg: &Config) {
+    pub fn decode_step(&self, token: u32, cache: &mut KVCache, cfg: &Config) -> Array1<f32> {
         let tc = &cfg.text_config;
         let pos = cache.k[0].nrows();
 
@@ -258,14 +260,46 @@ impl Weights {
 
         for (i, block) in self.layer.iter().enumerate() {
             let is_sliding = tc.layer_types[i] == "sliding_attention";
-            let (src,shared) = if is_sliding {
+            let (src, shared) = if i < 15 {
                 (i, false)
             } else {
                 (if is_sliding { 13 } else { 14 }, true)
             };
 
             let per_layer_input = ple.slice(s![.., i, ..]);
+
+            let (cos, sin) = if is_sliding {
+                (&cos_s, &sin_s)
+            } else {
+                (&cos_g, &sin_g)
+            };
+
+            let (out, k, v) = decoder_block(
+                hidden.view(),
+                (&cache.k[src], &cache.v[src]),
+                shared,
+                block,
+                per_layer_input,
+                cos,
+                sin,
+                tc,
+                is_sliding,
+            );
+
+            if !shared {
+                cache.k[i] = k;
+                cache.v[i] = v;
+            }
+
+            hidden = out;
         }
+
+        let hidden = rms_norm(hidden.view(), self.norm_f.view(), tc.rms_norm_eps);
+        let logits = hidden.dot(&self.embd.t());
+        let cap = tc.final_logit_softcapping;
+        let logits = logits.mapv(|x| cap * (x / cap).tanh());
+
+        logits.row(0).to_owned()
     }
 
     pub fn prepare_inputs(

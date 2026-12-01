@@ -278,7 +278,7 @@ fn masking(score: &mut Array2<f32>, is_sliding: bool, sliding_window: usize, off
         for j in 0..nk {
             if j > qi {
                 score[[i, j]] = f32::NEG_INFINITY;
-            } else if is_sliding && i - j > sliding_window {
+            } else if is_sliding && qi - j > sliding_window {
                 score[[i, j]] = f32::NEG_INFINITY;
             }
         }
