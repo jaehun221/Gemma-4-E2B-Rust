@@ -65,44 +65,26 @@ impl Weights {
     pub fn generate(
         &self,
         prompt: &str,
-        image_features: Option<ArrayView2<f32>>,
-        tokenizer: &Tokenizer,
-        cfg: &Config,
-        max: usize,
-    ) -> String {
-        let tc = &cfg.text_config;
-
-        let mut tokens = vec![tc.bos_token_id];
-        tokens.extend(tokenizer.encode(prompt, false).unwrap().get_ids());
-
-        for _ in 0..max {
-            let (logits, _) = self.forward(&tokens, image_features, &cfg);
-            let last = logits.row(logits.dim().0 - 1);
-
-            let next = argmax(last) as u32;
-
-            if next == tc.eos_token_id {
-                break;
-            }
-            tokens.push(next);
-        }
-
-        tokenizer.decode(&tokens[1..], false).unwrap()
-    }
-
-    pub fn generate_with_image(
-        &self,
-        path: &str,
-        text: &str,
+        image: Option<&str>,
         tokenizer: &Tokenizer,
         cfg: &Config,
         prc_cfg: &ProcessorConfig,
         max: usize,
     ) -> String {
-        let feat = self.vision.encode_image(path, prc_cfg, &cfg.vision_config);
+        let (ids, feat) = match image {
+            Some(path) => {
+                let feat = self.vision.encode_image(path, prc_cfg, &cfg.vision_config);
+                let ids = Self::build_image_prompt(feat.nrows(), prompt, tokenizer, cfg);
+                (ids, Some(feat))
+            }
+            None => {
+                let mut ids = vec![cfg.text_config.bos_token_id];
+                ids.extend(tokenizer.encode(prompt, false).unwrap().get_ids());
+                (ids, None)
+            }
+        };
 
-        let ids = Self::build_image_prompt(feat.nrows(), text, tokenizer, cfg);
-        self.generate_input_token_id(&ids, Some(feat.view()), tokenizer, cfg, max)
+        self.generate_input_token_id(&ids, feat.as_ref().map(|f| f.view()), tokenizer, cfg, max)
     }
 
     // .npy로 미리 생성해둔 token_id로 테스트 하기 위해 생성
