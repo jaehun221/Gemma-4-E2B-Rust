@@ -6,6 +6,7 @@ use crate::config::{ProcessorConfig, VisionConfig};
 use crate::loader::get_tensor;
 use crate::operation::{rms_norm_v, rope_tables_2d, vision_block};
 use crate::weights::Norms;
+use image::imageops::{self, FilterType};
 
 pub struct PatchInput {
     pub pixels: Array2<f32>,
@@ -88,10 +89,12 @@ pub fn preprocess(path: &str, prc_cfg: &ProcessorConfig) -> PatchInput {
     let h_target = (h as f32 * scale / cell_size as f32).floor() as usize * cell_size;
     let w_target = (w as f32 * scale / cell_size as f32).floor() as usize * cell_size;
 
-    if h_target != h as usize && w_target != w as usize {
-        // TODO: resize는 정해둔 이미지 사이즈로 테스트 후 정상 작동하면 이후에 추가
-        panic!("TODO: resize");
-    }
+
+    let img: RgbImage = if (w_target as u32, h_target as u32) != (w, h) {
+        imageops::resize(&img, w_target as u32, h_target as u32, FilterType::CatmullRom)
+    } else {
+        img
+    };
 
     let img_data: Vec<f32> = img
         .as_raw()

@@ -17,15 +17,6 @@ fn main() {
     let w = Weights::weights_load("gemma-4-e2b/model.safetensors", &cfg);
     let tokenizer = Tokenizer::from_file("gemma-4-e2b/tokenizer.json").unwrap();
 
-    let out = w.generate(
-        "The capital of France is",
-        None,
-        &tokenizer,
-        &cfg,
-        &prc_cfg,
-        30,
-    );
-    println!("{out}");
 
     let out = w.generate(
         "This image shows",
